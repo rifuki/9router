@@ -5,7 +5,7 @@ import { RISK_NOTICE } from "@/shared/constants/providersDisplay";
 const MEDIA_ENTRY_KEYS = [
   "serviceKinds", "ttsConfig", "sttConfig", "embeddingConfig",
   "imageConfig", "imageToTextConfig", "videoConfig", "musicConfig",
-  "searchViaChat", "searchConfig", "fetchConfig",
+  "searchViaChat", "searchConfig", "fetchConfig", "credentialFallback",
   "modelsFetcher", "mediaPriority", "hiddenKinds",
 ];
 
@@ -144,12 +144,15 @@ export const ID_TO_ALIAS = Object.values(AI_PROVIDERS).reduce((acc, p) => {
 // Helper: Get test max_tokens for validation
 export function getTestMaxTokens(providerId) {
   const provider = AI_PROVIDERS[providerId];
-  return provider?.testMaxTokens || 16;
+  // Default 1024: reasoning models spend budget on chain-of-thought before
+  // the answer; a tiny probe yields false "no choices" failures (upstream #3010).
+  // Per-provider testMaxTokens still overrides.
+  return provider?.testMaxTokens || 1024;
 }
 
 // Helper: Extract provider and get its validation max_tokens
 export function getTestMaxTokensForModel(modelId) {
-  if (!modelId || typeof modelId !== "string") return 16;
+  if (!modelId || typeof modelId !== "string") return 1024;
   const parts = modelId.split("/");
   const prefix = parts.length > 1 ? parts[0] : "";
   const providerId = prefix ? (ALIAS_TO_ID[prefix] || prefix) : "";
