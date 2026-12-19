@@ -300,6 +300,42 @@ function buildPromptText(messages) {
   return lines.join("\n\n") || "(empty)";
 }
 
+// Extract image parts from OpenAI/Anthropic-style message content arrays and
+// convert them to ACP image blocks ({ type:"image", data:<base64>, mimeType }).
+// Accepts: OpenAI image_url (data URL or object), Anthropic base64 image
+// source, AI SDK image/file parts. Remote http(s) URLs are skipped (ACP needs
+// inline base64; OpenCode always sends data URLs).
+function extractImages(messages) {
+  const images = [];
+  const pushDataUrl = (url) => {
+    if (typeof url !== "string") return;
+    const m = url.match(/^data:([^;,]+);base64,([\s\S]+)$/);
+    if (m) images.push({ type: "image", data: m[2].replace(/\s+/g, ""), mimeType: m[1] });
+  };
+  for (const m of messages) {
+    if (!m || !Array.isArray(m.content)) continue;
+    for (const p of m.content) {
+      if (!p || typeof p !== "object") continue;
+      if (p.type === "image_url") {
+        pushDataUrl(typeof p.image_url === "string" ? p.image_url : p.image_url?.url);
+      } else if (p.type === "input_image") {
+        pushDataUrl(typeof p.image_url === "string" ? p.image_url : p.image_url?.url);
+      } else if (p.type === "image") {
+        if (p.source?.type === "base64" && p.source?.data) {
+          images.push({ type: "image", data: p.source.data, mimeType: p.source.media_type || "image/png" });
+        } else if (typeof p.image === "string") {
+          pushDataUrl(p.image);
+        } else if (p.data) {
+          images.push({ type: "image", data: p.data, mimeType: p.mimeType || p.media_type || "image/png" });
+        }
+      } else if (p.type === "file" && typeof p.data === "string" && String(p.mediaType || "").startsWith("image/")) {
+        images.push({ type: "image", data: p.data, mimeType: p.mediaType });
+      }
+    }
+  }
+  return images;
+}
+
 // ─── DevinCliExecutor ─────────────────────────────────────────────────────────
 
 export class DevinCliExecutor extends BaseExecutor {
@@ -327,12 +363,13 @@ export class DevinCliExecutor extends BaseExecutor {
         ? b.input
         : [];
     const promptText = buildPromptText(messages);
+    const images = extractImages(messages);
     const workspaceCwd = resolveWorkspaceCwd(b);
     const devinBin = resolveDevinBin();
 
     log?.info?.(
       "DEVIN",
-      `devin acp → model=${model}, bin=${devinBin}, cwd=${workspaceCwd}`
+      `devin acp → model=${model}, bin=${devinBin}, cwd=${workspaceCwd}` + (images.length ? `, images=${images.length}` : "")
     );
 
     // Optional MCP servers via DEVIN_MCP_SERVERS (JSON object, devin config format):
@@ -357,6 +394,17 @@ export class DevinCliExecutor extends BaseExecutor {
     const clientToolResults = extractClientToolResults(messages);
     const clientToolsMcp = buildClientToolsMcp(clientTools, clientToolResults);
     const hasClientTools = !!clientToolsMcp;
+    // Devin's built-in tools run in this container, not the caller's workspace,
+    // and the model prefers them over MCP unless told otherwise. When client
+    // tools are exposed, steer every file/shell/search action through them.
+    // An image with no client tools goes to the tool-less summarizer agent (see agentType below), which half the
+    // time summarized the request instead of doing it; saying so up front made it answer every time in a trial.
+    const toolless = images.length > 0 && !hasClientTools;
+    const effectivePrompt = toolless
+      ? `[Instruction]\nThis is a task to carry out now, not a conversation to summarize. Do the request below and reply with only what it asks for: no <summary>, no overview.\n\n${promptText}`
+      : hasClientTools
+      ? `[System]\nYou are the model backend for an external coding agent. Your built-in shell/filesystem tools operate inside this server container and are WRONG for the user's project. For every file, shell, or search action you MUST call the clientTools MCP tools (names starting with mcp_). Call one tool, then end your turn; the real result arrives in the next message. Never claim output you did not receive.\n\n${promptText}`
+      : promptText;
     if (clientToolsMcp) {
       mcpServers["clientTools"] = clientToolsMcp;
       const seeded = Object.keys(clientToolResults).length;
@@ -413,9 +461,16 @@ export class DevinCliExecutor extends BaseExecutor {
         // `summarizer` (no tools, text-only) via CLI_DEVIN_AGENT_TYPE for a safer,
         // tool-less mode. WARNING: the default agent can run shell commands and
         // modify the filesystem on the host running 9router — only expose locally.
-        const agentType = process.env.CLI_DEVIN_AGENT_TYPE?.trim();
+        // A picture with no client tools is a question about the picture (comic pages, screenshots). The default
+        // agent saves it to a file and explores it with shell and read tools first, which took minutes and timed
+        // the caller out; the tool-less summarizer agent answers from the image in seconds.
+        const agentType = process.env.CLI_DEVIN_AGENT_TYPE?.trim() || (toolless ? "summarizer" : "");
         const acpArgs = ["acp"];
         if (agentType) acpArgs.push("--agent-type", agentType);
+        // devin 3000.17+ ignores session/new `model` (or silently keeps the
+        // account default); the CLI flag is the reliable per-session override.
+        // Accepts fuzzy names, so registry ids like "swe-2-1" resolve fine.
+        if (model) acpArgs.push("--model", model);
 
         // Spawn in the client workspace cwd (from <cwd> env context) so built-in
         // file tools create/delete relative paths in the user's project.
@@ -564,9 +619,9 @@ export class DevinCliExecutor extends BaseExecutor {
                 model,
                 choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
                 usage: {
-                  prompt_tokens: Math.ceil(promptText.length / 4),
+                  prompt_tokens: Math.ceil(effectivePrompt.length / 4),
                   completion_tokens: Math.ceil(totalText.length / 4),
-                  total_tokens: Math.ceil((promptText.length + totalText.length) / 4),
+                  total_tokens: Math.ceil((effectivePrompt.length + totalText.length) / 4),
                   estimated: true,
                 },
               })}\n\n`
@@ -642,7 +697,7 @@ export class DevinCliExecutor extends BaseExecutor {
               promptSent = true;
               sendRpc("session/prompt", {
                 sessionId,
-                prompt: [{ type: "text", text: promptText }],
+                prompt: [{ type: "text", text: effectivePrompt }, ...images],
               });
               continue;
             }
@@ -787,8 +842,10 @@ export class DevinCliExecutor extends BaseExecutor {
         });
 
         // ── Send initialize ───────────────────────────────────────────────
+        // ACP protocol version is an integer (1). Older devin builds tolerated
+        // "0.3"; 3000.17+ rejects anything else with -32602 Invalid params.
         sendRpc("initialize", {
-          protocolVersion: "0.3",
+          protocolVersion: 1,
           clientInfo: { name: "9router", version: "1.0" },
           capabilities: {},
         });
@@ -809,6 +866,7 @@ export class DevinCliExecutor extends BaseExecutor {
       transformedBody: {
         model,
         cwd: workspaceCwd,
+        images: images.length,
         clientTools: clientTools.map((t) => t?.function?.name || t?.name).filter(Boolean),
         clientToolResults: Object.keys(clientToolResults),
         mcpServers: Object.keys(mcpServers),
