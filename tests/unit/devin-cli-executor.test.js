@@ -207,7 +207,7 @@ describe("DevinCliExecutor ACP session/new", () => {
 
   it("spawns the default agent (with built-in tools) by default", async () => {
     const { child } = await runExecute();
-    expect(child.args).toEqual(["acp"]);
+    expect(child.args).toEqual(["acp", "--model", "swe-1.6-fast"]);
   });
 
   it("seeds MCP with tool_result from prior client round-trip", async () => {
@@ -347,7 +347,7 @@ describe("DevinCliExecutor ACP session/new", () => {
     process.env.CLI_DEVIN_AGENT_TYPE = "summarizer";
     try {
       const { child } = await runExecute();
-      expect(child.args).toEqual(["acp", "--agent-type", "summarizer"]);
+      expect(child.args).toEqual(["acp", "--agent-type", "summarizer", "--model", "swe-1.6-fast"]);
     } finally {
       delete process.env.CLI_DEVIN_AGENT_TYPE;
     }
