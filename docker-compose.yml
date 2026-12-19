@@ -14,23 +14,25 @@ services:
       PORT: ${PORT:-20128}
       HOSTNAME: 0.0.0.0
       DATA_DIR: /app/data
+      XDG_DATA_HOME: /app/data
+      CLI_DEVIN_BIN: /app/data/devin/bin/devin
     ports:
-      - "${PORT:-20128}:${PORT:-20128}"
+      - "127.0.0.1:${PORT:-20128}:${PORT:-20128}"
     volumes:
       - 9router-data:/app/data
     labels:
       - traefik.enable=true
-      - traefik.docker.network=traefik-public
+      - traefik.docker.network=dokploy-network
       - traefik.http.routers.9router.rule=Host(`9router.rifuki.dev`)
       - traefik.http.routers.9router.entrypoints=websecure
       - traefik.http.routers.9router.tls.certresolver=letsencrypt
       - traefik.http.services.9router.loadbalancer.server.port=20128
     networks:
-      - traefik-public
+      - dokploy-network
 
 volumes:
   9router-data:
 
 networks:
-  traefik-public:
+  dokploy-network:
     external: true
